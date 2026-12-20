@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'models/vocab_item.dart';
+import 'screens/hangul_screen.dart';
 import 'services/pronunciation_scorer.dart';
 import 'services/storage_service.dart';
 import 'services/stt_service.dart';
@@ -77,12 +78,14 @@ class StudyHomePage extends StatefulWidget {
 class _StudyHomePageState extends State<StudyHomePage> {
   static const String _allCategory = 'All';
 
+  int _tabIndex = 0;
   double _speechRate = SharedPreferencesStorageService.defaultSpeechRate;
   Set<String> _learnedIds = <String>{};
+  bool _showRomanization = true;
   String _selectedCategory = _allCategory;
   bool _isLoading = true;
 
-  String? _listeningItemId;
+  String? _listeningId;
   String _liveTranscript = '';
   final Map<String, PronunciationResult> _pronunciationResults = {};
 
@@ -99,8 +102,8 @@ class _StudyHomePageState extends State<StudyHomePage> {
     super.dispose();
   }
 
-  Future<void> _speakItem(VocabItem item) async {
-    final warning = await widget.ttsService.speak(item.hangul);
+  Future<void> _speakText(String text) async {
+    final warning = await widget.ttsService.speak(text);
     if (!mounted || warning == null) return;
     _showMessage(warning);
   }
@@ -111,15 +114,15 @@ class _StudyHomePageState extends State<StudyHomePage> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<void> _togglePractice(VocabItem item) async {
-    if (_listeningItemId == item.id) {
+  Future<void> _togglePractice(String id, String targetText) async {
+    if (_listeningId == id) {
       await widget.sttService.stopListening();
       if (!mounted) return;
-      setState(() => _listeningItemId = null);
+      setState(() => _listeningId = null);
       return;
     }
 
-    if (_listeningItemId != null) {
+    if (_listeningId != null) {
       await widget.sttService.stopListening();
     }
 
@@ -127,12 +130,12 @@ class _StudyHomePageState extends State<StudyHomePage> {
       onStatus: (status) {
         if (!mounted) return;
         if (status == 'done' || status == 'notListening') {
-          setState(() => _listeningItemId = null);
+          setState(() => _listeningId = null);
         }
       },
       onError: (error) {
         if (!mounted) return;
-        setState(() => _listeningItemId = null);
+        setState(() => _listeningId = null);
         _showMessage('Speech recognition error: $error');
       },
     );
@@ -150,7 +153,7 @@ class _StudyHomePageState extends State<StudyHomePage> {
     }
 
     setState(() {
-      _listeningItemId = item.id;
+      _listeningId = id;
       _liveTranscript = '';
     });
 
@@ -158,16 +161,16 @@ class _StudyHomePageState extends State<StudyHomePage> {
       onResult: (recognizedText, isFinal) {
         if (!mounted) return;
         final result = PronunciationScorer.evaluate(
-          target: item.hangul,
+          target: targetText,
           recognized: recognizedText,
         );
         setState(() {
           _liveTranscript = recognizedText;
           if (recognizedText.trim().isNotEmpty) {
-            _pronunciationResults[item.id] = result;
+            _pronunciationResults[id] = result;
           }
           if (isFinal) {
-            _listeningItemId = null;
+            _listeningId = null;
           }
         });
       },
@@ -175,7 +178,7 @@ class _StudyHomePageState extends State<StudyHomePage> {
 
     if (!mounted) return;
     if (!started) {
-      setState(() => _listeningItemId = null);
+      setState(() => _listeningId = null);
       _showMessage('Could not start microphone listening.');
     }
   }
@@ -184,16 +187,19 @@ class _StudyHomePageState extends State<StudyHomePage> {
     final results = await Future.wait([
       widget.storageService.getSpeechRate(),
       widget.storageService.getLearnedIds(),
+      widget.storageService.getShowRomanization(),
       widget.ttsService.init(),
     ]);
     final rate = results[0] as double;
     final learned = results[1] as Set<String>;
+    final showRom = results[2] as bool;
     await widget.ttsService.setSpeechRate(rate);
 
     if (!mounted) return;
     setState(() {
       _speechRate = rate;
       _learnedIds = learned;
+      _showRomanization = showRom;
       _isLoading = false;
     });
   }
@@ -202,6 +208,12 @@ class _StudyHomePageState extends State<StudyHomePage> {
     setState(() => _speechRate = rate);
     await widget.ttsService.setSpeechRate(rate);
     await widget.storageService.setSpeechRate(rate);
+  }
+
+  Future<void> _toggleRomanization() async {
+    final next = !_showRomanization;
+    setState(() => _showRomanization = next);
+    await widget.storageService.setShowRomanization(next);
   }
 
   Future<void> _toggleLearned(String id) async {
@@ -235,6 +247,16 @@ class _StudyHomePageState extends State<StudyHomePage> {
       appBar: AppBar(
         title: const Text("Let's Korean · 한국어"),
         actions: [
+          IconButton(
+            tooltip: _showRomanization
+                ? 'Hide romanization'
+                : 'Show romanization',
+            onPressed: _toggleRomanization,
+            icon: Icon(
+              _showRomanization ? Icons.abc : Icons.abc_outlined,
+              color: _showRomanization ? theme.colorScheme.primary : null,
+            ),
+          ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Center(
@@ -251,43 +273,75 @@ class _StudyHomePageState extends State<StudyHomePage> {
           : Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 760),
-                child: Column(
-                  children: [
-                    _ControlsPanel(
-                      categories: _categories,
-                      selectedCategory: _selectedCategory,
-                      speechRate: _speechRate,
-                      onCategorySelected: (cat) {
-                        setState(() => _selectedCategory = cat);
-                      },
-                      onSpeechRateChanged: _updateSpeechRate,
-                    ),
-                    Expanded(
-                      child: ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                        itemCount: _filteredItems.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 10),
-                        itemBuilder: (context, index) {
-                          final item = _filteredItems[index];
-                          final isLearned = _learnedIds.contains(item.id);
-                          final isListening = _listeningItemId == item.id;
-                          return _VocabCard(
-                            item: item,
-                            isLearned: isLearned,
-                            isListening: isListening,
-                            liveTranscript: isListening ? _liveTranscript : '',
-                            pronunciationResult: _pronunciationResults[item.id],
-                            onSpeak: () => _speakItem(item),
-                            onPractice: () => _togglePractice(item),
-                            onToggleLearned: () => _toggleLearned(item.id),
-                          );
-                        },
+                child: _tabIndex == 0
+                    ? Column(
+                        children: [
+                          _ControlsPanel(
+                            categories: _categories,
+                            selectedCategory: _selectedCategory,
+                            speechRate: _speechRate,
+                            onCategorySelected: (cat) {
+                              setState(() => _selectedCategory = cat);
+                            },
+                            onSpeechRateChanged: _updateSpeechRate,
+                          ),
+                          Expanded(
+                            child: ListView.separated(
+                              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                              itemCount: _filteredItems.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 10),
+                              itemBuilder: (context, index) {
+                                final item = _filteredItems[index];
+                                final isLearned = _learnedIds.contains(item.id);
+                                final isListening = _listeningId == item.id;
+                                return _VocabCard(
+                                  item: item,
+                                  isLearned: isLearned,
+                                  showRomanization: _showRomanization,
+                                  isListening: isListening,
+                                  liveTranscript: isListening
+                                      ? _liveTranscript
+                                      : '',
+                                  pronunciationResult:
+                                      _pronunciationResults[item.id],
+                                  onSpeak: () => _speakText(item.hangul),
+                                  onPractice: () =>
+                                      _togglePractice(item.id, item.hangul),
+                                  onToggleLearned: () =>
+                                      _toggleLearned(item.id),
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      )
+                    : HangulScreen(
+                        showRomanization: _showRomanization,
+                        onSpeak: _speakText,
+                        onPractice: _togglePractice,
+                        listeningId: _listeningId,
+                        liveTranscript: _liveTranscript,
+                        pronunciationResults: _pronunciationResults,
                       ),
-                    ),
-                  ],
-                ),
               ),
             ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (index) => setState(() => _tabIndex = index),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.chat_bubble_outline),
+            selectedIcon: Icon(Icons.chat_bubble),
+            label: 'Phrases',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.grid_view_outlined),
+            selectedIcon: Icon(Icons.grid_view),
+            label: 'Hangul',
+          ),
+        ],
+      ),
     );
   }
 }
@@ -356,6 +410,7 @@ class _VocabCard extends StatelessWidget {
   const _VocabCard({
     required this.item,
     required this.isLearned,
+    required this.showRomanization,
     required this.isListening,
     required this.liveTranscript,
     required this.pronunciationResult,
@@ -366,6 +421,7 @@ class _VocabCard extends StatelessWidget {
 
   final VocabItem item;
   final bool isLearned;
+  final bool showRomanization;
   final bool isListening;
   final String liveTranscript;
   final PronunciationResult? pronunciationResult;
@@ -398,13 +454,15 @@ class _VocabCard extends StatelessWidget {
                           fontWeight: FontWeight.w700,
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        item.romanization,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.primary,
+                      if (showRomanization) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          item.romanization,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.primary,
+                          ),
                         ),
-                      ),
+                      ],
                       const SizedBox(height: 2),
                       Text(item.english, style: theme.textTheme.bodyLarge),
                     ],

@@ -9,6 +9,7 @@ import 'package:lets_korean/services/tts_service.dart';
 class InMemoryStorageService implements StorageService {
   double _speechRate = SharedPreferencesStorageService.defaultSpeechRate;
   Set<String> _learnedIds = <String>{};
+  bool _showRomanization = true;
 
   @override
   Future<double> getSpeechRate() async => _speechRate;
@@ -24,6 +25,14 @@ class InMemoryStorageService implements StorageService {
   @override
   Future<void> setLearnedIds(Set<String> ids) async {
     _learnedIds = Set<String>.from(ids);
+  }
+
+  @override
+  Future<bool> getShowRomanization() async => _showRomanization;
+
+  @override
+  Future<void> setShowRomanization(bool show) async {
+    _showRomanization = show;
   }
 }
 
@@ -162,6 +171,21 @@ void main() {
       await tester.pump();
       expect(find.text('1 / 12 learned'), findsOneWidget);
       expect(await storage.getLearnedIds(), {'greet_hello'});
+
+      // Toggle romanization off
+      expect(find.text('annyeonghaseyo'), findsOneWidget);
+      await tester.tap(find.byTooltip('Hide romanization'));
+      await tester.pump();
+      expect(find.text('annyeonghaseyo'), findsNothing);
+      expect(await storage.getShowRomanization(), isFalse);
+
+      // Switch to Hangul tab and tap a consonant
+      await tester.tap(find.text('Hangul'));
+      await tester.pumpAndSettle();
+      expect(find.text('Basic Consonants (자음) — 14 core consonants'), findsOneWidget);
+      await tester.tap(find.text('ㄴ').first);
+      await tester.pump();
+      expect(tts.spokenTexts.last, '나');
     },
   );
 }

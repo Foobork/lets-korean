@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:js_interop';
 
+import 'package:flutter/foundation.dart';
 import 'package:web/web.dart' as web;
 
 import 'tts_service.dart';
@@ -8,8 +10,8 @@ TtsService createPlatformTtsService() => WebTtsService();
 
 /// Direct Web Speech API (`window.speechSynthesis`) implementation for browsers.
 ///
-/// Avoids `flutter_tts_web`'s internal `ttsState` lockups by creating a fresh
-/// [web.SpeechSynthesisUtterance] per utterance and preferring local `ko` voices.
+/// Avoids `flutter_tts_web`'s internal `ttsState` lockups and guards against
+/// Chromium's `cancel()` + immediate `speak()` race condition.
 class WebTtsService implements TtsService {
   double _speechRate = 0.45;
   web.SpeechSynthesisUtterance? _activeUtterance;
@@ -29,7 +31,14 @@ class WebTtsService implements TtsService {
   Future<String?> speak(String text) async {
     try {
       final synth = web.window.speechSynthesis;
-      synth.cancel();
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        // Chromium often drops speak() if called in the same turn as cancel().
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+      }
+      if (synth.paused) {
+        synth.resume();
+      }
 
       final utterance = web.SpeechSynthesisUtterance(text);
       utterance.lang = 'ko-KR';
@@ -50,29 +59,54 @@ class WebTtsService implements TtsService {
             : koreanVoices.first;
         utterance.voice = chosen;
         utterance.lang = chosen.lang;
+        debugPrint(
+          'WebTtsService: speaking "$text" with voice="${chosen.name}" '
+          'lang="${chosen.lang}" local=${chosen.localService}',
+        );
+      } else {
+        debugPrint(
+          'WebTtsService: no ko voice in ${voices.length} voices; '
+          'falling back to lang=ko-KR',
+        );
       }
 
-      // Keep reference until end/error so GC doesn't collect callbacks.
+      final errorCompleter = Completer<String?>();
       _activeUtterance = utterance;
+      utterance.onstart = ((web.Event _) {
+        if (!errorCompleter.isCompleted) {
+          errorCompleter.complete(null);
+        }
+      }).toJS;
       utterance.onend = ((web.Event _) {
         if (identical(_activeUtterance, utterance)) {
           _activeUtterance = null;
         }
+        if (!errorCompleter.isCompleted) {
+          errorCompleter.complete(null);
+        }
       }).toJS;
-      utterance.onerror = ((web.Event _) {
+      utterance.onerror = ((web.SpeechSynthesisErrorEvent event) {
         if (identical(_activeUtterance, utterance)) {
           _activeUtterance = null;
         }
+        debugPrint('WebTtsService error: ${event.error}');
+        if (!errorCompleter.isCompleted) {
+          errorCompleter.complete('Speech error: ${event.error}');
+        }
       }).toJS;
 
-      synth.resume();
       synth.speak(utterance);
 
       if (voices.isNotEmpty && koreanVoices.isEmpty) {
-        return 'No Korean (ko-KR) voice found in Chrome. '
+        return 'No Korean (ko-KR) voice found in Chrome (${voices.length} voices). '
             'Install Korean speech in Windows Settings or try Edge.';
       }
-      return null;
+
+      // Wait briefly to catch immediate synthesis errors without blocking long utterances.
+      return await errorCompleter.future.timeout(
+        const Duration(milliseconds: 350),
+        onTimeout: () => null,
+      );
     } catch (e) {
       return 'Browser audio playback error: $e';
     }
