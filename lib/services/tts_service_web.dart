@@ -42,8 +42,10 @@ class WebTtsService implements TtsService {
 
       final utterance = web.SpeechSynthesisUtterance(text);
       utterance.lang = 'ko-KR';
-      // App slider is 0.25..0.85 (0.50 = normal on native); map to Web 0.5..1.7.
-      utterance.rate = (_speechRate * 2.0).clamp(0.5, 1.7);
+      // App slider is 0.25..0.85; map to Web 0.60..1.20 so higher settings
+      // stay natural and avoid clipping phonemes in Chrome's Google voice.
+      final normalized = ((_speechRate - 0.25) / 0.60).clamp(0.0, 1.0);
+      utterance.rate = 0.60 + normalized * 0.60;
       utterance.pitch = 1.0;
       utterance.volume = 1.0;
 
