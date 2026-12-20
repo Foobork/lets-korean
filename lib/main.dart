@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'models/vocab_item.dart';
+import 'services/pronunciation_scorer.dart';
 import 'services/storage_service.dart';
+import 'services/stt_service.dart';
 import 'services/tts_service.dart';
 
 void main() {
@@ -10,7 +12,8 @@ void main() {
   runApp(
     LetsKoreanApp(
       storageService: SharedPreferencesStorageService(),
-      ttsService: FlutterTtsService(),
+      ttsService: createTtsService(),
+      sttService: SpeechToTextService(),
     ),
   );
 }
@@ -20,11 +23,13 @@ class LetsKoreanApp extends StatelessWidget {
     super.key,
     required this.storageService,
     required this.ttsService,
+    this.sttService,
     this.useGoogleFonts = true,
   });
 
   final StorageService storageService;
   final TtsService ttsService;
+  final SttService? sttService;
   final bool useGoogleFonts;
 
   @override
@@ -45,6 +50,7 @@ class LetsKoreanApp extends StatelessWidget {
       home: StudyHomePage(
         storageService: storageService,
         ttsService: ttsService,
+        sttService: sttService ?? SpeechToTextService(),
       ),
     );
   }
@@ -55,11 +61,13 @@ class StudyHomePage extends StatefulWidget {
     super.key,
     required this.storageService,
     required this.ttsService,
+    required this.sttService,
     this.items = starterVocab,
   });
 
   final StorageService storageService;
   final TtsService ttsService;
+  final SttService sttService;
   final List<VocabItem> items;
 
   @override
@@ -74,6 +82,10 @@ class _StudyHomePageState extends State<StudyHomePage> {
   String _selectedCategory = _allCategory;
   bool _isLoading = true;
 
+  String? _listeningItemId;
+  String _liveTranscript = '';
+  final Map<String, PronunciationResult> _pronunciationResults = {};
+
   @override
   void initState() {
     super.initState();
@@ -83,15 +95,89 @@ class _StudyHomePageState extends State<StudyHomePage> {
   @override
   void dispose() {
     widget.ttsService.dispose();
+    widget.sttService.dispose();
     super.dispose();
   }
 
   Future<void> _speakItem(VocabItem item) async {
     final warning = await widget.ttsService.speak(item.hangul);
     if (!mounted || warning == null) return;
+    _showMessage(warning);
+  }
+
+  void _showMessage(String message) {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(warning)));
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _togglePractice(VocabItem item) async {
+    if (_listeningItemId == item.id) {
+      await widget.sttService.stopListening();
+      if (!mounted) return;
+      setState(() => _listeningItemId = null);
+      return;
+    }
+
+    if (_listeningItemId != null) {
+      await widget.sttService.stopListening();
+    }
+
+    final available = await widget.sttService.initialize(
+      onStatus: (status) {
+        if (!mounted) return;
+        if (status == 'done' || status == 'notListening') {
+          setState(() => _listeningItemId = null);
+        }
+      },
+      onError: (error) {
+        if (!mounted) return;
+        setState(() => _listeningItemId = null);
+        _showMessage('Speech recognition error: $error');
+      },
+    );
+
+    if (!mounted) return;
+    if (!available) {
+      final detail = widget.sttService.lastError;
+      _showMessage(
+        detail == null || detail.isEmpty
+            ? 'Speech recognition is not available on this browser/device. '
+                  'Allow microphone access or try Chrome/Edge/macOS.'
+            : 'Speech recognition unavailable ($detail).',
+      );
+      return;
+    }
+
+    setState(() {
+      _listeningItemId = item.id;
+      _liveTranscript = '';
+    });
+
+    final started = await widget.sttService.startListening(
+      onResult: (recognizedText, isFinal) {
+        if (!mounted) return;
+        final result = PronunciationScorer.evaluate(
+          target: item.hangul,
+          recognized: recognizedText,
+        );
+        setState(() {
+          _liveTranscript = recognizedText;
+          if (recognizedText.trim().isNotEmpty) {
+            _pronunciationResults[item.id] = result;
+          }
+          if (isFinal) {
+            _listeningItemId = null;
+          }
+        });
+      },
+    );
+
+    if (!mounted) return;
+    if (!started) {
+      setState(() => _listeningItemId = null);
+      _showMessage('Could not start microphone listening.');
+    }
   }
 
   Future<void> _loadState() async {
@@ -184,10 +270,15 @@ class _StudyHomePageState extends State<StudyHomePage> {
                         itemBuilder: (context, index) {
                           final item = _filteredItems[index];
                           final isLearned = _learnedIds.contains(item.id);
+                          final isListening = _listeningItemId == item.id;
                           return _VocabCard(
                             item: item,
                             isLearned: isLearned,
+                            isListening: isListening,
+                            liveTranscript: isListening ? _liveTranscript : '',
+                            pronunciationResult: _pronunciationResults[item.id],
                             onSpeak: () => _speakItem(item),
+                            onPractice: () => _togglePractice(item),
                             onToggleLearned: () => _toggleLearned(item.id),
                           );
                         },
@@ -265,13 +356,21 @@ class _VocabCard extends StatelessWidget {
   const _VocabCard({
     required this.item,
     required this.isLearned,
+    required this.isListening,
+    required this.liveTranscript,
+    required this.pronunciationResult,
     required this.onSpeak,
+    required this.onPractice,
     required this.onToggleLearned,
   });
 
   final VocabItem item;
   final bool isLearned;
+  final bool isListening;
+  final String liveTranscript;
+  final PronunciationResult? pronunciationResult;
   final VoidCallback onSpeak;
+  final VoidCallback onPractice;
   final VoidCallback onToggleLearned;
 
   @override
@@ -284,46 +383,184 @@ class _VocabCard extends StatelessWidget {
           : null,
       child: Padding(
         padding: const EdgeInsets.all(16),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.hangul,
+                        style: theme.textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        item.romanization,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(item.english, style: theme.textTheme.bodyLarge),
+                    ],
+                  ),
+                ),
+                IconButton.filledTonal(
+                  tooltip: 'Listen (ko-KR)',
+                  onPressed: onSpeak,
+                  icon: const Icon(Icons.volume_up),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  tooltip: isListening
+                      ? 'Stop listening'
+                      : 'Practice speaking (ko-KR)',
+                  onPressed: onPractice,
+                  style: isListening
+                      ? IconButton.styleFrom(
+                          backgroundColor: theme.colorScheme.errorContainer,
+                          foregroundColor: theme.colorScheme.onErrorContainer,
+                        )
+                      : null,
+                  icon: Icon(isListening ? Icons.stop : Icons.mic),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  tooltip: isLearned ? 'Mark as unlearned' : 'Mark as learned',
+                  onPressed: onToggleLearned,
+                  icon: Icon(
+                    isLearned ? Icons.check_circle : Icons.check_circle_outline,
+                    color: isLearned ? theme.colorScheme.primary : null,
+                  ),
+                ),
+              ],
+            ),
+            if (isListening) ...[
+              const SizedBox(height: 10),
+              Row(
                 children: [
-                  Text(
-                    item.hangul,
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: theme.colorScheme.error,
                     ),
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    item.romanization,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.primary,
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      liveTranscript.isEmpty
+                          ? 'Listening in Korean...'
+                          : 'Listening: $liveTranscript',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.error,
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(item.english, style: theme.textTheme.bodyLarge),
                 ],
               ),
-            ),
-            IconButton.filledTonal(
-              tooltip: 'Listen (ko-KR)',
-              onPressed: onSpeak,
-              icon: const Icon(Icons.volume_up),
-            ),
-            const SizedBox(width: 8),
-            IconButton(
-              tooltip: isLearned ? 'Mark as unlearned' : 'Mark as learned',
-              onPressed: onToggleLearned,
-              icon: Icon(
-                isLearned ? Icons.check_circle : Icons.check_circle_outline,
-                color: isLearned ? theme.colorScheme.primary : null,
-              ),
-            ),
+            ] else if (pronunciationResult != null) ...[
+              const SizedBox(height: 10),
+              _PronunciationFeedbackBanner(result: pronunciationResult!),
+            ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _PronunciationFeedbackBanner extends StatelessWidget {
+  const _PronunciationFeedbackBanner({required this.result});
+
+  final PronunciationResult result;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final Color badgeColor;
+    if (result.score >= 85) {
+      badgeColor = const Color(0xFF1B7F3B);
+    } else if (result.score >= 60) {
+      badgeColor = const Color(0xFFB45309);
+    } else {
+      badgeColor = theme.colorScheme.error;
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: badgeColor.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '${result.score}% · ${result.feedbackLabel}',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: badgeColor,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Heard: ${result.recognized}',
+                  style: theme.textTheme.bodySmall,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          if (result.syllableMatches.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              children: result.syllableMatches.map((m) {
+                return Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: m.matched
+                        ? const Color(0xFF1B7F3B).withValues(alpha: 0.12)
+                        : theme.colorScheme.error.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    m.syllable,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: m.matched
+                          ? const Color(0xFF1B7F3B)
+                          : theme.colorScheme.error,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ],
+        ],
       ),
     );
   }

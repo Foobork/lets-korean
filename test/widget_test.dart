@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lets_korean/main.dart';
+import 'package:lets_korean/services/pronunciation_scorer.dart';
 import 'package:lets_korean/services/storage_service.dart';
+import 'package:lets_korean/services/stt_service.dart';
 import 'package:lets_korean/services/tts_service.dart';
 
 class InMemoryStorageService implements StorageService {
@@ -28,12 +30,9 @@ class InMemoryStorageService implements StorageService {
 class FakeTtsService implements TtsService {
   final List<String> spokenTexts = [];
   double? lastSpeechRate;
-  bool initialized = false;
 
   @override
-  Future<void> init() async {
-    initialized = true;
-  }
+  Future<void> init() async {}
 
   @override
   Future<void> setSpeechRate(double rate) async {
@@ -53,32 +52,116 @@ class FakeTtsService implements TtsService {
   void dispose() {}
 }
 
+class FakeSttService implements SttService {
+  bool _listening = false;
+  void Function(String recognizedText, bool isFinal)? _onResult;
+
+  @override
+  bool get isAvailable => true;
+
+  @override
+  bool get isListening => _listening;
+
+  @override
+  String? get lastError => null;
+
+  @override
+  Future<bool> initialize({
+    void Function(String status)? onStatus,
+    void Function(String error)? onError,
+  }) async => true;
+
+  @override
+  Future<bool> startListening({
+    required void Function(String recognizedText, bool isFinal) onResult,
+  }) async {
+    _listening = true;
+    _onResult = onResult;
+    return true;
+  }
+
+  void emitResult(String text, {bool isFinal = true}) {
+    if (isFinal) _listening = false;
+    _onResult?.call(text, isFinal);
+  }
+
+  @override
+  Future<void> stopListening() async {
+    _listening = false;
+  }
+
+  @override
+  void dispose() {}
+}
+
 void main() {
-  testWidgets('Displays Korean phrases, plays TTS, and toggles learned state', (
-    WidgetTester tester,
-  ) async {
-    final storage = InMemoryStorageService();
-    final tts = FakeTtsService();
+  group('PronunciationScorer', () {
+    test('scores exact match as 100%', () {
+      final result = PronunciationScorer.evaluate(
+        target: '안녕하세요',
+        recognized: '안녕하세요',
+      );
+      expect(result.score, 100);
+      expect(result.feedbackLabel, 'Great!');
+      expect(result.syllableMatches.every((m) => m.matched), isTrue);
+    });
 
-    await tester.pumpWidget(
-      LetsKoreanApp(
-        storageService: storage,
-        ttsService: tts,
-        useGoogleFonts: false,
-      ),
-    );
-    await tester.pumpAndSettle();
+    test('uses Jamo decomposition for partial Hangul similarity', () {
+      final result = PronunciationScorer.evaluate(
+        target: '안',
+        recognized: '앙',
+      );
+      // ㅇ + ㅏ + ㄴ vs ㅇ + ㅏ + ㅇ => 2/3 Jamo match (~67%)
+      expect(result.score, 67);
+      expect(result.feedbackLabel, 'Close');
+    });
 
-    expect(find.text('안녕하세요'), findsOneWidget);
-    expect(find.text('0 / 12 learned'), findsOneWidget);
-
-    await tester.tap(find.byIcon(Icons.volume_up).first);
-    await tester.pump();
-    expect(tts.spokenTexts, ['안녕하세요']);
-
-    await tester.tap(find.byIcon(Icons.check_circle_outline).first);
-    await tester.pump();
-    expect(find.text('1 / 12 learned'), findsOneWidget);
-    expect(await storage.getLearnedIds(), {'greet_hello'});
+    test('ignores spaces and punctuation', () {
+      final result = PronunciationScorer.evaluate(
+        target: '얼마예요?',
+        recognized: '얼마예요',
+      );
+      expect(result.score, 100);
+    });
   });
+
+  testWidgets(
+    'Displays Korean phrases, plays TTS, evaluates speech, and toggles learned state',
+    (WidgetTester tester) async {
+      final storage = InMemoryStorageService();
+      final tts = FakeTtsService();
+      final stt = FakeSttService();
+
+      await tester.pumpWidget(
+        LetsKoreanApp(
+          storageService: storage,
+          ttsService: tts,
+          sttService: stt,
+          useGoogleFonts: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('안녕하세요'), findsOneWidget);
+      expect(find.text('0 / 12 learned'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.volume_up).first);
+      await tester.pump();
+      expect(tts.spokenTexts, ['안녕하세요']);
+
+      await tester.tap(find.byIcon(Icons.mic).first);
+      await tester.pump();
+      expect(find.text('Listening in Korean...'), findsOneWidget);
+
+      stt.emitResult('안녕하세요', isFinal: true);
+      await tester.pump();
+      expect(find.text('100% · Great!'), findsOneWidget);
+      expect(find.text('Heard: 안녕하세요'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.check_circle_outline).first);
+      await tester.pump();
+      expect(find.text('1 / 12 learned'), findsOneWidget);
+      expect(await storage.getLearnedIds(), {'greet_hello'});
+    },
+  );
 }
